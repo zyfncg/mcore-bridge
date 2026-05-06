@@ -10,6 +10,10 @@ class LLMModelType:
 
     qwen3_emb = 'qwen3_emb'
 
+    mistral4 = 'mistral4'  # Mistral-Small-4-119B-2603 (MoE + MLA)
+    ministral3 = 'ministral3'  # Ministral-3-3B/8B/14B-2512 (dense, GQA, YaRN RoPE)
+    gemma4 = 'gemma4'  # Gemma4-26B-A4B (dense MLP + optional MoE, sliding-window attn, GeLU)
+
 
 class MLLMModelType:
     qwen2_vl = 'qwen2_vl'

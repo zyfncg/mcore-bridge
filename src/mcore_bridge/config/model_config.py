@@ -145,6 +145,11 @@ class ModelConfig(TransformerConfig):
     layernorm_epsilon: float = 1e-5
     swiglu: bool = True
     quick_geglu: bool = False
+    # If True, use GeGLU (Gated Linear Unit with GELU-tanh-approx as the gate activation).
+    # The activation is: gelu(approximate='tanh')(gate) * up.
+    # This is what Gemma4 / Gemma3 uses (HF's `hidden_activation = "gelu_pytorch_tanh"`).
+    # Implies gated_linear_unit=True and disables swiglu/quick_geglu.
+    geglu_tanh: bool = False
     activation_func_clamp_value: Optional[float] = None
     glu_linear_offset: float = 0.
     untie_embeddings_and_output_weights: bool = True
@@ -302,6 +307,20 @@ class ModelConfig(TransformerConfig):
             assert not self.swiglu
             self.gated_linear_unit = True
             self.activation_func = quick_gelu
+        if self.geglu_tanh:
+            # GeGLU with tanh-approx GELU (Gemma4 / Gemma3 / "gelu_pytorch_tanh").
+            # We bind activation_func = F.gelu(..., approximate='tanh') so the
+            # mcore MLP fallback path computes  gelu_tanh(gate) * up  directly.
+            # Skipping the fused bias_geglu_impl is intentional: that fused kernel
+            # also dispatches on `activation_func == F.gelu` (regardless of the
+            # `approximate=` flag), so to avoid silent re-binding to erf-GELU we
+            # disable bias_activation_fusion for this activation.
+            assert not self.swiglu and not self.quick_geglu, (
+                "geglu_tanh is mutually exclusive with swiglu/quick_geglu"
+            )
+            self.gated_linear_unit = True
+            self.activation_func = lambda x: F.gelu(x, approximate='tanh')
+            self.bias_activation_fusion = False
         if self.pipeline_dtype is None:
             self.pipeline_dtype = self.params_dtype
         if self.apply_query_key_layer_scaling is None:

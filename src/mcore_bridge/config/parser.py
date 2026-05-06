@@ -52,6 +52,8 @@ config_mapping = {
     'dsa_indexer_head_dim': ['index_head_dim'],
     'dsa_indexer_topk': ['index_topk'],
     'dsa_indexer_rotary_interleaved': ['indexer_rope_interleave'],
+    # mistral4 / rope_interleave
+    'rotary_interleaved': ['rope_interleave'],
     # other
     'original_max_position_embeddings': ['original_max_position_embeddings'],
     'partial_rotary_factor': ['partial_rotary_factor'],
@@ -192,6 +194,156 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             res['moe_layer_freq'] = f"[{','.join(moe_layer_freq)}]"
     elif hf_model_type == 'glm4v':
         res['rotary_interleaved'] = True
+
+    elif llm_model_type == 'mistral4':
+        # MLA: same structure as DeepSeek-V2; q/kv layernorms required
+        res['qk_layernorm'] = True
+        # MLA does not use GQA; drop num_query_groups to avoid megatron-core bug #1475
+        res.pop('num_query_groups', None)
+        # rope_parameters is a nested dict; _convert_config only handles flat attributes,
+        # so we extract the relevant fields manually here.
+        _text_cfg = getattr(res['hf_config'], 'text_config', res['hf_config'])
+        _rope_params = getattr(_text_cfg, 'rope_parameters', None) or {}
+        if isinstance(_rope_params, dict):
+            if 'rope_theta' in _rope_params and 'rotary_base' not in res:
+                res['rotary_base'] = int(_rope_params['rope_theta'])
+            if ('original_max_position_embeddings' in _rope_params
+                    and 'original_max_position_embeddings' not in res):
+                res['original_max_position_embeddings'] = _rope_params['original_max_position_embeddings']
+            if _rope_params.get('rope_type') == 'yarn' or _rope_params.get('type') == 'yarn':
+                # Pass the full rope_parameters dict as rope_scaling so megatron-core
+                # can apply YaRN frequency scaling at runtime.
+                res['rope_scaling'] = _rope_params
+        # All 36 layers are MoE (first_k_dense_replace=0 is handled by the generic block below)
+        # Remove dense ffn_hidden_size since all layers use moe_ffn_hidden_size
+        res.pop('ffn_hidden_size', None)
+
+    elif llm_model_type == 'ministral3':
+        # Dense LLM wrapped in Mistral3ForConditionalGeneration; no MoE, no MLA.
+        # rope_parameters is a nested dict (same pattern as mistral4); extract manually.
+        _text_cfg = getattr(res['hf_config'], 'text_config', res['hf_config'])
+        _rope_params = getattr(_text_cfg, 'rope_parameters', None) or {}
+        if isinstance(_rope_params, dict):
+            if 'rope_theta' in _rope_params and 'rotary_base' not in res:
+                res['rotary_base'] = int(_rope_params['rope_theta'])
+            if ('original_max_position_embeddings' in _rope_params
+                    and 'original_max_position_embeddings' not in res):
+                res['original_max_position_embeddings'] = _rope_params['original_max_position_embeddings']
+            if _rope_params.get('rope_type') == 'yarn' or _rope_params.get('type') == 'yarn':
+                res['rope_scaling'] = _rope_params
+        # Ministral-3 has no attention/QKV bias; ModelConfig defaults add_qkv_bias=True,
+        # so we must explicitly disable it to avoid the bridge looking for q_proj.bias.
+        res['add_qkv_bias'] = False
+
+    elif llm_model_type in ('gemma4', 'gemma4_text'):
+        # Gemma4-26B-A4B: dense GQA LLM wrapped in Gemma4ForConditionalGeneration.
+        # Phase-1 support: trains the dense MLP path only; MoE experts and PLE are
+        # excluded from weight mapping in Gemma4Bridge.
+        _text_cfg = getattr(res['hf_config'], 'text_config', res['hf_config'])
+
+        # head_dim: local SWA layers use 256, global layers use 512.
+        # Megatron-Core ModelConfig has a single kv_channels field, so we
+        # normalise to the local head_dim (256) for phase-1.
+        res['kv_channels'] = getattr(_text_cfg, 'head_dim', 256)
+
+        # Sliding-window local attention: window_size from config (default 512,
+        # A4B likely 1024).  Every 6th layer (positions 5,11,...) is full attention,
+        # so window_attn_skip_freq = 6 (layer_types list is 5 sliding + 1 full).
+        # ModelConfig.tuple_type() requires a string "N,0"; the second element (0)
+        # means no window cap for full-attention layers.
+        _swa = getattr(_text_cfg, 'sliding_window', 512)
+        res['window_size'] = f'{_swa},0'
+        layer_types = getattr(_text_cfg, 'layer_types', [])
+        if layer_types:
+            # Strict derivation: require a uniform (period-N) sliding+full pattern,
+            # i.e. every N-th layer (0-indexed at N-1) is full_attention and the
+            # rest are sliding_attention. Fail loudly on any deviation instead of
+            # silently falling back to skip_freq=6 — that silent default previously
+            # masked real config drift.
+            full_indices = [i for i, t in enumerate(layer_types) if t == 'full_attention']
+            assert len(full_indices) >= 1, (
+                f'gemma4: layer_types has no full_attention layer: {layer_types}'
+            )
+            if len(full_indices) == 1:
+                period = full_indices[0] + 1
+            else:
+                periods = [full_indices[i+1] - full_indices[i]
+                           for i in range(len(full_indices) - 1)]
+                assert len(set(periods)) == 1, (
+                    f'gemma4: non-uniform window_attn_skip_freq; '
+                    f'full layer indices={full_indices}, periods={periods}'
+                )
+                period = periods[0]
+                # Also validate the leading run length matches the period.
+                assert full_indices[0] == period - 1, (
+                    f'gemma4: first full layer at idx {full_indices[0]}, '
+                    f'expected {period - 1} for period {period}'
+                )
+            # Verify every position in layer_types matches (full at (i+1)%period==0).
+            for i, t in enumerate(layer_types):
+                expected = 'full_attention' if (i + 1) % period == 0 else 'sliding_attention'
+                assert t == expected, (
+                    f'gemma4: layer_types[{i}]={t!r}, expected {expected!r} '
+                    f'for uniform period {period}. Full layer_types={layer_types}'
+                )
+            res['window_attn_skip_freq'] = period
+
+        # RoPE: use sliding-attention (local) rope config as the global mcore setting.
+        # Global-attention layers use a different rope_theta (1e6) and partial_rotary_factor
+        # (0.25); these are approximated by the local config in phase-1.
+        # Note: Gemma4TextConfig exposes rope_parameters as a rope_scaling property, which
+        # is a nested dict {sliding_attention: {...}, full_attention: {...}}.
+        # _convert_config picks this up via getattr and sets res['rope_scaling'] to the
+        # nested dict; we must clear it here so ModelConfig.rope_scaling stays None and
+        # _get_rope_type() correctly falls back to 'default'.
+        _rope_params = getattr(_text_cfg, 'rope_parameters', {}) or {}
+        _local_rope = _rope_params.get('sliding_attention', {})
+        if _local_rope.get('rope_theta'):
+            res['rotary_base'] = int(_local_rope['rope_theta'])
+        # Clear the nested rope_scaling – mcore uses plain default RoPE for gemma4 phase-1.
+        res['rope_scaling'] = None
+
+        # Gemma4 FFN: act_fn(gate_proj(x)) * up_proj(x) with gelu_pytorch_tanh as the
+        # gating activation.  This is a Gated Linear Unit (GLU) — same structure as
+        # SwiGLU but with gelu(approximate='tanh') instead of silu.
+        # → swiglu=False so silu is NOT used; geglu_tanh=True enables the GLU path
+        #   with gelu_pytorch_tanh and sets gated_linear_unit=True so mcore allocates
+        #   linear_fc1 with shape [2*ffn_hidden_size, hidden_size].
+        # Previously this was set to quick_geglu=True, which uses OpenAI-style
+        # x*sigmoid(1.702*x). That diverges sharply from gelu_tanh on large
+        # activations and produced ~0.68 max_abs error in down_proj.in even at fp32
+        # (op_diff_layer0_only.py confirmed this is the dominant error source).
+        res['swiglu'] = False
+        res['geglu_tanh'] = True
+
+        # Gemma4 attention has q_norm and k_norm (RMSNorm per head, with_scale=True).
+        # Enable qk_layernorm so mcore allocates q_layernorm/k_layernorm modules and
+        # the weight mapping in _set_qk_layernorm picks up q_norm.weight / k_norm.weight.
+        res['qk_layernorm'] = True
+
+        # No QKV bias.
+        res['add_qkv_bias'] = False
+
+        # Gemma4 attention uses scaling=1.0 (NOT 1/sqrt(head_dim)).
+        # HF Gemma4Attention.__init__: self.scaling = 1.0
+        # Mcore default: softmax_scale = 1/sqrt(kv_channels) = 1/sqrt(256) ≈ 0.0625
+        # Without this override the QK dot products are 16× too small → wrong softmax → wrong logits.
+        res['softmax_scale'] = 1.0
+
+
+        # lm_head is tied to embed_tokens; untie_embeddings_and_output_weights = True
+        # because Gemma4Loader sets tie_word_embeddings=False before weight loading.
+        res['untie_embeddings_and_output_weights'] = True
+
+        # MoE: do NOT expose num_moe_experts to mcore TransformerConfig.
+        # Gemma4 MoE is handled entirely by Gemma4TransformerLayer (custom module);
+        # mcore's native MoE layer (MoELayer) is NOT used.  Exposing num_moe_experts
+        # would cause mcore to build MoELayer inside TransformerLayer, conflicting with
+        # our custom wrapper.  EP process groups are initialized separately via
+        # expert_model_parallel_size in MegatronArguments; Gemma4Bridge._wrap_layers
+        # reads ep_rank/ep_size directly from parallel_state.
+        for _k in ('num_moe_experts', 'moe_ffn_hidden_size', 'moe_router_topk'):
+            res.pop(_k, None)
 
     if 'partial_rotary_factor' not in res and 'partial_rotary_factor' in rope_scaling:
         res['partial_rotary_factor'] = rope_scaling['partial_rotary_factor']
