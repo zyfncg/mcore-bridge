@@ -303,6 +303,10 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         # Clear the nested rope_scaling – mcore uses plain default RoPE for gemma4 phase-1.
         res['rope_scaling'] = None
 
+        # FP8 MoE: padding ensures expert token counts align to 16
+        # (FP8 GEMM leading dimension requirement). Only enable when fp8/fp4 is active.
+        res['moe_router_padding_for_quantization'] = bool(res.get('fp8') or res.get('fp4'))
+
         # Gemma4 FFN: act_fn(gate_proj(x)) * up_proj(x) with gelu_pytorch_tanh as the
         # gating activation.  This is a Gated Linear Unit (GLU) — same structure as
         # SwiGLU but with gelu(approximate='tanh') instead of silu.
